@@ -1,14 +1,27 @@
 #!/usr/bin/python3
-"""Read a file containing arbitrary extra attributes to advertise in the startd,
-and add those extra attributes to the pilot config file.
 """
-# TODO Does not support multi-line strings or escaping newlines
+Reads files containing arbitrary extra attributes to advertise in the startd,
+and/or extra environment variables to include in the job environment,
+and add those extra attributes or env vars to the pilot config file.
 
-from argparse import ArgumentParser, FileType
-import io
+Both input files should be in `key=value` format.
+Full line comments starting with `#` are accepted.
+Leading and trailing whitespace, as well as whitespace around the `=`, is
+stripped.  Otherwise, values are treated literally - quotes are not stripped,
+escape sequences are not evaluated.
+Multi-line strings are not supported.
+"""
+
 import re
 import sys
-from typing import Dict
+from argparse import ArgumentParser, Namespace
+from pathlib import Path
+from typing import Any, Dict
+
+_ENCODING = "utf-8"
+_ENC_ERRORS = "surrogateescape"
+_EMPTY_PATH = Path()
+_STDOUT_PATH = Path('-')
 
 
 def complain(*args, **kwargs):
@@ -17,45 +30,263 @@ def complain(*args, **kwargs):
     return print(*args, **kwargs)
 
 
-def read_attributes(attribs_fh: io.TextIOBase) -> Dict:
-    """Read attributes from a filehandle to a dict"""
-    attributes = {}
-    for idx, line in enumerate(attribs_fh, start=1):
+# from https://github.com/dask/dask-jobqueue/blob/55b972741f2cb0a8a9702637d335f89e5345c7af/dask_jobqueue/htcondor.py#L152 (by matyas)
+def _double_up_quotes(instr):
+    return instr.replace("'", "''").replace('"', '""')
+
+
+# from https://github.com/dask/dask-jobqueue/blob/55b972741f2cb0a8a9702637d335f89e5345c7af/dask_jobqueue/htcondor.py#L156 (by matyas)
+def quote_environment(env: Dict[str, Any]):
+    """
+    Quote a dict using the Condor submit file "new" environment quoting rules.
+    Values will be converted to str before quoting.
+
+    You will need to surround the result in double-quotes before using it in
+    config or an Environment attribute.
+
+    Example:
+    >>> quote_environment({"one": 1, "two": '"2"', "three": "spacey 'quoted' value"})
+    'one=1 two=""2"" three=\'spacey \'\'quoted\'\' value\''
+    """
+    entries = []
+    for k, v in env.items():
+        qv = _double_up_quotes(str(v))
+        if " " in qv or "'" in qv:
+            qv = "'" + qv + "'"
+        entries.append("%s=%s" % (k, qv))
+
+    return " ".join(entries)
+
+
+# from GPT
+def unquote_environment(envstr: str) -> Dict[str, str]:
+    """
+    Parse an HTCondor environment string produced by quote_environment()
+    back into a dict.  The outer double quotes should already have been
+    stripped.  The environment string must be in the "new" format.
+    """
+    out: Dict[str, str] = {}
+
+    i = 0
+    n = len(envstr)
+
+    while i < n:
+        # Skip whitespace between entries
+        while i < n and envstr[i].isspace():
+            i += 1
+
+        if i >= n:
+            break
+
+        # Parse key
+        eq = envstr.index("=", i)
+        key = envstr[i:eq]
+        i = eq + 1
+
+        # Parse value
+        if i < n and envstr[i] == "'":
+            # Quoted value
+            i += 1
+            value_chars = []
+
+            while i < n:
+                c = envstr[i]
+
+                if c == "'":
+                    if i + 1 < n and envstr[i + 1] == "'":
+                        # two single quotes -> literal single quote
+                        value_chars.append("'")
+                        i += 2
+                    else:
+                        # closing quote
+                        i += 1
+                        break
+
+                elif c == '"':
+                    if i + 1 < n and envstr[i + 1] == '"':
+                        # two double quotes -> literal double quote
+                        value_chars.append('"')
+                        i += 2
+                    else:
+                        value_chars.append('"')
+                        i += 1
+
+                else:
+                    value_chars.append(c)
+                    i += 1
+            value = "".join(value_chars)
+
+        else:
+            # Unquoted value ends at next space
+            start = i
+            while i < n and not envstr[i].isspace():
+                i += 1
+            value = envstr[start:i]
+
+            # Undo doubled double quotes
+            value = value.replace('""', '"')
+
+        out[key] = value
+
+    return out
+
+
+def read_input(input_file: Path) -> Dict:
+    """
+    Read attributes or environment to add from a path to a dict
+
+    Returns an empty dict if the file does not exist.
+    """
+    result: Dict[str, str] = {}
+    if not input_file.is_file():
+        return result
+    input_lines = input_file.read_text(
+        encoding=_ENCODING, errors=_ENC_ERRORS
+    ).splitlines()
+    for idx, line in enumerate(input_lines, start=1):
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         try:
-            key, value = re.split("\s*=\s*", line, 1)
+            key, value = re.split(r"\s*=\s*", line, 1)
         except ValueError:
-            complain(f"skipping invalid line {idx} ({line!r})")
+            complain(f"{input_file}:{idx}: invalid line ({line!r})")
             continue
         if not re.match(r"[A-Za-z_][A-Za-z0-9_]*", key):
-            complain(f"line {idx} has invalid key ({key!r})")
+            complain(f"{input_file}:{idx}: invalid key ({key!r})")
             continue
-        attributes[key] = value
-    return attributes
+        result[key] = value
+    return result
 
 
-def write_config(attributes: Dict, config_fh: io.TextIOBase):
-    """Write attributes and a STARTD_ATTRS line to condor config, based on a dict"""
-    keys = sorted(attributes)
-    for key in keys:
-        config_fh.write(f"{key} = {attributes[key]}\n")
+def write_config(
+    attributes: Dict[str, str], environment: Dict[str, str], config_file: Path
+):
+    """
+    Append condor config to the given config file based on dicts:
 
-    config_fh.write(f'STARTD_ATTRS = $(STARTD_ATTRS) {" ".join(keys)}\n')
+    * If attributes is specified and non-empty, appends the attributes
+      and a STARTD_ATTRS line.
+    * If environment is specified and non-empty, appends a
+      STARTER_JOB_ENVIRONMENT line.
+    """
+    new_lines = []
+    if attributes:
+        keys = sorted(attributes)
+        for key in keys:
+            new_lines.append(f"{key} = {attributes[key]}")
+
+        new_lines.append(f'STARTD_ATTRS = $(STARTD_ATTRS) {" ".join(keys)}')
+
+    if environment:
+        new_lines.append(
+            f'STARTER_JOB_ENVIRONMENT = "{quote_environment(environment)}"'
+        )
+    if config_file != _STDOUT_PATH:
+        with open(
+            config_file, "at", encoding=_ENCODING, errors=_ENC_ERRORS
+        ) as config_fh:
+            config_fh.write("\n".join(new_lines) + "\n")
+    else:
+        print("\n".join(new_lines))
+
+
+def read_existing_environment(pilot_config: Path) -> Dict[str, str]:
+    """
+    Read the STARTER_JOB_ENVIRONMENT line from an existing pilot config file
+    and return it as a dict.
+
+    Macros are not evaluated.  If there are multiple STARTER_JOB_ENVIRONMENT
+    lines, the last line wins.
+    """
+    environment: Dict[str, str] = {}
+    if pilot_config == _STDOUT_PATH:
+        return environment
+    try:
+        pilot_config_lines = pilot_config.read_text(
+            encoding=_ENCODING, errors=_ENC_ERRORS
+        ).splitlines()
+    except (OSError, ValueError):
+        return environment
+    for idx, line in enumerate(pilot_config_lines, start=1):
+        line = line.strip()
+        try:
+            key, value = re.split(r"\s*=\s*", line, 1)
+            if key.lower() != "starter_job_environment":
+                continue
+        except ValueError:
+            continue
+        if len(value) < 2:
+            continue
+        if value[0] != '"' or value[-1] != '"':
+            complain(f"{pilot_config}:{idx}: can't handle value {value!r}")
+            continue
+        value_inner = value[1:-1]
+
+        environment = unquote_environment(value_inner)
+        # keep going: if there are multiple lines, the last one must win
+
+    return environment
+
+
+def get_parser():
+    """
+    Return the ArgumentParser instance for the program.
+    """
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--attributes",
+        metavar="PATH",
+        type=Path,
+        default=_EMPTY_PATH,
+        help="path to file to read extra attributes from",
+    )
+    parser.add_argument(
+        "--environment",
+        metavar="PATH",
+        type=Path,
+        default=_EMPTY_PATH,
+        help="path to file to read extra environment variables from",
+    )
+    parser.add_argument(
+        "pilot_config",
+        type=Path,
+        nargs="?",
+        default=_STDOUT_PATH,
+        help="path to pilot config file to read from/append to; "
+        + "default: write to stdout",
+    )
+    return parser
+
+
+def validate_args(parser: ArgumentParser, args: Namespace):
+    """
+    Validate the provided arguments. Uses parser.error() to signal errors
+    (which raises SystemExit(2)).
+    """
+    if args.pilot_config.exists() and not args.pilot_config.is_file():
+        parser.error(f"pilot_config {args.pilot_config} must be a file")
+    if args.attributes == _EMPTY_PATH and args.environment == _EMPTY_PATH:
+        parser.error("Either --attributes or --environment be specified")
+    if args.attributes != _EMPTY_PATH and not args.attributes.is_file():
+        parser.error(f"--attributes {args.attributes} is not a file")
+    if args.environment != _EMPTY_PATH and not args.environment.is_file():
+        parser.error(f"--environment {args.environment} is not a file")
 
 
 def main():
     """Main function"""
-    parser = ArgumentParser()
-    parser.add_argument("attributes_file", type=FileType("rt"),
-                        help="The file to read extra attributes from")
-    parser.add_argument("pilot_config_file", type=FileType("at"),
-                        help="The pilot config file to append startd attributes to")
+    parser = get_parser()
     args = parser.parse_args()
+    validate_args(parser, args)
 
-    attributes = read_attributes(args.attributes_file)
-    write_config(attributes, args.pilot_config_file)
+    attributes = read_input(args.attributes)
+    environment_input = read_input(args.environment)
+    environment = {}
+    if environment_input:
+        environment.update(read_existing_environment(args.pilot_config))
+        environment.update(environment_input)
+    write_config(attributes, environment, args.pilot_config)
 
 
 try:
