@@ -631,11 +631,13 @@ EOF
 
 
 
-# Read a file for arbitrary additional attributes to insert into the startd ad
-extra_attributes_file=/etc/osg/extra-attributes.cfg
-if [[ -f $extra_attributes_file ]]; then
-    /usr/local/sbin/add-extra-attributes "$extra_attributes_file" "$PILOT_CONFIG_FILE"
-fi
+# Read files for arbitrary additional attributes to insert into the startd ad
+# and environment to insert into the starter and job.
+# Missing files will be skipped.
+/usr/local/sbin/add-extra-attributes \
+    --attributes=/etc/osg/extra-attributes.cfg \
+    --environment=/etc/osg/extra-environment.cfg \
+    "$PILOT_CONFIG_FILE"
 
 # cleanup leftovers from previous instances
 if is_true "$GARBAGE_COLLECTION"; then
