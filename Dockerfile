@@ -237,6 +237,9 @@ ENV ITB=false
 # Set a non-dockerhub container registry mirror for apptainer to avoid pull rate limits
 ENV APPTAINER_REGISTRY_MIRROR=
 
+# Pelican cache to use instead of the nearest. Add ",+" to try the nearest cache in case the listed ones fail.
+ENV PREFERRED_CACHES=
+
 # Extra values to add to the job environment - must be in 'new' environment format, see condor_submit(1)
 ENV EXTRA_JOB_ENV=
 

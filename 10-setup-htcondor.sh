@@ -8,6 +8,13 @@ if [ `id -u` = 0 ]; then
 fi
 
 
+if [[ $PREFERRED_CACHES ]]; then
+    export PELICAN_CLIENT_PREFERREDCACHES="$PREFERRED_CACHES"
+    export OSDF_CLIENT_PREFERREDCACHES="$PREFERRED_CACHES"
+fi
+
+
+
 #
 # Taken from creation/web_base/condor_startup.sh in the gwms
 # Set a variable read from a file
@@ -604,6 +611,7 @@ export IS_CONTAINER_PILOT=1
 
 unset SINGULARITY_BIND
 export GLIDEIN_SINGULARITY_BINARY_OVERRIDE=$APPTAINER_PATH
+
 ${default_image_executable} $glidein_config
 ./main/singularity_setup.sh $glidein_config
 ${singularity_extras_lib}   $glidein_config
