@@ -8,13 +8,6 @@ if [ `id -u` = 0 ]; then
 fi
 
 
-if [[ $PREFERRED_CACHES ]]; then
-    export PELICAN_CLIENT_PREFERREDCACHES="$PREFERRED_CACHES"
-    export OSDF_CLIENT_PREFERREDCACHES="$PREFERRED_CACHES"
-fi
-
-
-
 #
 # Taken from creation/web_base/condor_startup.sh in the gwms
 # Set a variable read from a file
@@ -415,6 +408,14 @@ if is_true "$GLIDEIN_RANDOMIZE_NAME"; then
 else
     NETWORK_HOSTNAME="${sanitized_resourcename}.$(hostname)"
 fi
+
+
+if [[ $PREFERRED_CACHES ]]; then
+    echo "Setting preferred Pelican caches to $PREFERRED_CACHES"
+    export PELICAN_CLIENT_PREFERREDCACHES="$PREFERRED_CACHES"
+    export OSDF_CLIENT_PREFERREDCACHES="$PREFERRED_CACHES"
+fi
+
 
 osgvo_advertise_base=${script_exec_prefix}osgvo-advertise-base
 osgvo_advertise_userenv=${script_exec_prefix}osgvo-advertise-userenv
